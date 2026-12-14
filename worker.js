@@ -1,7 +1,7 @@
-// Market Brief — a Cloudflare Worker that Siri and AI agents can read.
+// Market Analysis — a Cloudflare Worker that Siri and AI agents can read.
 //
 //   /siri            spoken-style plain text (for an iPhone Shortcut / Siri)
-//   /siri/crypto     one section only (crypto, options, fed, trump, elon, news)
+//   /siri/crypto     one section only (crypto, commodities, options, fed, trump, news)
 //   /api             full JSON          /api/options  one section as JSON
 //   /mcp             MCP server (connect Claude or another agent to it)
 //   /openapi.json    OpenAPI spec (ChatGPT custom GPT "Actions", etc.)
@@ -10,17 +10,15 @@
 //
 // Optional settings (Cloudflare → Worker → Settings → Variables and Secrets):
 //   ACCESS_KEY         if set, every request needs ?key=... (or "Authorization: Bearer ...")
-//   X_BEARER_TOKEN     X API token, needed for Elon's latest post (X API is pay-per-use)
 //   COINGECKO_API_KEY  optional free CoinGecko demo key (higher rate limits)
 //   TZ                 time zone for spoken times, default Asia/Manila
 //   COINS              id:Name:SYMBOL list for CoinGecko
 //   NEWS_FEEDS         comma-separated RSS feed URLs
 //   FED_SCHEDULE       JSON array to override the built-in FOMC schedule
 //   OILPRICEAPI_KEY    optional free oilpriceapi.com key, backup for oil if Yahoo is down
-//   ELON_CACHE_SECONDS how long to reuse Elon's post before paying X again (default 1800)
-// Optional KV binding named CACHE keeps the cache across restarts (recommended with X).
+// Optional KV binding named CACHE keeps the cache across restarts.
 
-const VERSION = "1.2.0";
+const VERSION = "1.3.0";
 
 const DEFAULTS = {
   TZ: "Asia/Manila",
@@ -30,9 +28,6 @@ const DEFAULTS = {
   NEWS_FEEDS:
     "https://feeds.bbci.co.uk/news/world/rss.xml,https://www.aljazeera.com/xml/rss/all.xml,https://feeds.npr.org/1004/rss.xml",
   TRUMP_FEED: "https://trumpstruth.org/feed",
-  ELON_X_USER_ID: "44196397",
-  ELON_X_HANDLE: "elonmusk",
-  ELON_CACHE_SECONDS: "1800",
 };
 
 // FOMC schedule (federalreserve.gov, revised Nov 12, 2026). Decisions are released 2:00 PM US Eastern
@@ -51,17 +46,17 @@ const FED_SCHEDULE = [
   { dates: "January 25-26, 2028", decision_utc: "2028-01-26T19:00:00Z", decision: true },
 ];
 
-const SECTIONS = ["crypto", "commodities", "options", "fed", "trump", "elon", "news"];
+const SECTIONS = ["crypto", "commodities", "options", "fed", "trump", "news"];
 const ALIASES = {
   prices: ["crypto"], price: ["crypto"], btc: ["crypto"], coins: ["crypto"], altcoins: ["crypto"],
   gold: ["commodities"], oil: ["commodities"], commodity: ["commodities"], markets: ["crypto", "commodities"],
   expiry: ["options"], deribit: ["options"],
   rates: ["fed"], fomc: ["fed"],
-  tweets: ["trump", "elon"], posts: ["trump", "elon"], musk: ["elon"],
+  tweets: ["trump"], posts: ["trump"], truth: ["trump"],
   headlines: ["news"], all: SECTIONS, brief: SECTIONS,
 };
 
-const UA = "MarketBrief/1.0 (+personal dashboard)";
+const UA = "MarketAnalysis/1.0 (+personal dashboard)";
 
 // ───────────────────────────── helpers ─────────────────────────────
 
@@ -368,6 +363,52 @@ function summarizeExpiry(expiry, rows) {
     contracts: rows.length,
   };
 }
+// Option rows: { expiry (ms), strike, type "C"|"P", oi (coins), underlying (USD) }
+async function deribitRows(cur) {
+  let lastErr;
+  for (const host of ["www.deribit.com", "deribit.com"]) {
+    try {
+      const j = await fetchJSON(`https://${host}/api/v2/public/get_book_summary_by_currency?currency=${cur}&kind=option`, {
+        headers: { "user-agent": BROWSER_UA, accept: "application/json" },
+      });
+      const rows = [];
+      for (const r of j.result || []) {
+        const p = parseInstrument(r.instrument_name);
+        if (p && r.open_interest > 0) rows.push({ ...p, oi: r.open_interest, underlying: r.underlying_price });
+      }
+      if (!rows.length) throw new Error("no option data");
+      return rows;
+    } catch (e) { lastErr = e; }
+  }
+  throw lastErr;
+}
+
+async function okxRows(cur) {
+  const h = { headers: { "user-agent": BROWSER_UA, accept: "application/json" } };
+  const [oi, idx] = await Promise.all([
+    fetchJSON(`https://www.okx.com/api/v5/public/open-interest?instType=OPTION&instFamily=${cur}-USD`, h),
+    fetchJSON(`https://www.okx.com/api/v5/market/index-tickers?instId=${cur}-USD`, h),
+  ]);
+  if (oi.code && oi.code !== "0") throw new Error(`OKX: ${oi.msg || oi.code}`);
+  const index = parseFloat(idx.data && idx.data[0] && idx.data[0].idxPx);
+  const rows = [];
+  for (const r of oi.data || []) {
+    const m = (r.instId || "").match(/^[A-Z]+-[A-Z]+-(\d{2})(\d{2})(\d{2})-([\d.]+)-([CP])$/);
+    if (!m) continue;
+    const coins = parseFloat(r.oiCcy);
+    const usdVal = parseFloat(r.oiUsd);
+    if (!(coins > 0) && !(usdVal > 0)) continue;
+    const under = coins > 0 && usdVal > 0 ? usdVal / coins : index;
+    rows.push({
+      expiry: Date.UTC(2000 + +m[1], +m[2] - 1, +m[3], 8, 0, 0), // OKX options also expire 08:00 UTC
+      strike: parseFloat(m[4]), type: m[5],
+      oi: coins > 0 ? coins : usdVal / index, underlying: under,
+    });
+  }
+  if (!rows.length) throw new Error("OKX returned no option data");
+  return rows;
+}
+
 async function getOptions(env) {
   const currencies = cfg(env, "OPTIONS_CURRENCIES").split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
   const now = Date.now();
@@ -375,37 +416,34 @@ async function getOptions(env) {
   const errors = [];
   await Promise.all(
     currencies.map(async (cur) => {
-      try {
-        const j = await fetchJSON(
-          `https://www.deribit.com/api/v2/public/get_book_summary_by_currency?currency=${cur}&kind=option`
-        );
-        const groups = new Map();
-        for (const r of j.result || []) {
-          const p = parseInstrument(r.instrument_name);
-          if (!p || p.expiry <= now || !(r.open_interest > 0)) continue;
-          if (!groups.has(p.expiry)) groups.set(p.expiry, []);
-          groups.get(p.expiry).push({ ...p, oi: r.open_interest, underlying: r.underlying_price });
-        }
-        const expiries = [...groups.keys()].sort((a, b) => a - b);
-        if (!expiries.length) throw new Error("no open option expiries");
-        const next = summarizeExpiry(expiries[0], groups.get(expiries[0]));
-        const window = expiries.filter((e) => e - now <= 35 * 864e5).map((e) => summarizeExpiry(e, groups.get(e)));
-        const biggest = window.reduce((a, b) => (b.notional_usd > a.notional_usd ? b : a), next);
-        const total = expiries.reduce((s, e) => s + groups.get(e).reduce((t, r) => t + r.oi * (r.underlying || 0), 0), 0);
-        out.push({
-          currency: cur,
-          next,
-          biggest_next_35_days: biggest.expiry_utc === next.expiry_utc ? null : biggest,
-          total_open_interest_usd: Math.round(total),
-        });
-      } catch (e) {
-        errors.push(`${cur}: ${e.message}`);
+      let rows, source;
+      try { rows = await deribitRows(cur); source = "Deribit"; }
+      catch (e1) {
+        try { rows = await okxRows(cur); source = "OKX"; }
+        catch (e2) { errors.push(`${cur}: Deribit ${e1.message}; OKX ${e2.message}`); return; }
       }
+      const groups = new Map();
+      for (const r of rows) {
+        if (r.expiry <= now) continue;
+        if (!groups.has(r.expiry)) groups.set(r.expiry, []);
+        groups.get(r.expiry).push(r);
+      }
+      const expiries = [...groups.keys()].sort((a, b) => a - b);
+      if (!expiries.length) { errors.push(`${cur}: no open option expiries`); return; }
+      const next = summarizeExpiry(expiries[0], groups.get(expiries[0]));
+      const window = expiries.filter((e) => e - now <= 35 * 864e5).map((e) => summarizeExpiry(e, groups.get(e)));
+      const biggest = window.reduce((a, b) => (b.notional_usd > a.notional_usd ? b : a), next);
+      const total = expiries.reduce((s, e) => s + groups.get(e).reduce((t, r) => t + r.oi * (r.underlying || 0), 0), 0);
+      out.push({
+        currency: cur, source, next,
+        biggest_next_35_days: biggest.expiry_utc === next.expiry_utc ? null : biggest,
+        total_open_interest_usd: Math.round(total),
+      });
     })
   );
-  if (!out.length) return { ok: false, error: `Deribit unavailable (${errors.join("; ")})` };
+  if (!out.length) return { ok: false, error: `Options data unavailable (${errors.join(" | ")})` };
   out.sort((a, b) => currencies.indexOf(a.currency) - currencies.indexOf(b.currency));
-  return { ok: true, source: "Deribit", options: out, errors: errors.length ? errors : undefined };
+  return { ok: true, source: [...new Set(out.map((o) => o.source))].join(", "), options: out, errors: errors.length ? errors : undefined };
 }
 
 async function getFed(env) {
@@ -457,30 +495,6 @@ async function getTrump(env) {
   }
 }
 
-async function getElon(env) {
-  if (!env.X_BEARER_TOKEN) {
-    return { ok: false, needs_setup: true, error: "Add an X API bearer token (X_BEARER_TOKEN) to enable Elon's posts." };
-  }
-  try {
-    const id = cfg(env, "ELON_X_USER_ID");
-    const j = await fetchJSON(
-      `https://api.x.com/2/users/${id}/tweets?max_results=5&exclude=replies,retweets&tweet.fields=created_at`,
-      { headers: { authorization: `Bearer ${env.X_BEARER_TOKEN}` } }
-    );
-    const handle = cfg(env, "ELON_X_HANDLE");
-    const posts = (j.data || []).slice(0, 3).map((t) => ({
-      text: decodeEntities(t.text || ""),
-      url: `https://x.com/${handle}/status/${t.id}`,
-      published: t.created_at || null,
-    }));
-    if (!posts.length) return { ok: false, error: "X returned no posts" };
-    return { ok: true, source: "X API", platform: "X", posts };
-  } catch (e) {
-    const hint = e.status === 402 || e.status === 403 ? " — check your X API credits" : e.status === 429 ? " — rate limited" : "";
-    return { ok: false, error: `X API error (${e.message})${hint}` };
-  }
-}
-
 async function getNews(env) {
   const feeds = cfg(env, "NEWS_FEEDS").split(",").map((s) => s.trim()).filter(Boolean);
   const results = await Promise.allSettled(feeds.map((u) => fetchText(u).then(parseFeed)));
@@ -507,7 +521,6 @@ const LOADERS = {
   options: { ttl: () => 300, fn: getOptions },
   fed: { ttl: () => 3600, fn: getFed },
   trump: { ttl: () => 300, fn: getTrump },
-  elon: { ttl: (env) => Math.max(60, parseInt(cfg(env, "ELON_CACHE_SECONDS"), 10) || 1800), fn: getElon },
   news: { ttl: () => 600, fn: getNews },
 };
 
@@ -550,7 +563,7 @@ function speak(brief, env) {
   const solo = brief.sections.length === 1;
   if (!solo) {
     lines.push(
-      `Market brief for ${new Date().toLocaleString("en-US", { timeZone: tz, weekday: "long", hour: "numeric", minute: "2-digit" })}.`
+      `Market analysis for ${new Date().toLocaleString("en-US", { timeZone: tz, weekday: "long", hour: "numeric", minute: "2-digit" })}.`
     );
   }
 
@@ -610,7 +623,7 @@ function speak(brief, env) {
     else if (r && r.effective_fed_funds_rate != null) lines.push(`The effective fed funds rate is ${r.effective_fed_funds_rate} percent.`);
   }
 
-  for (const [key, who] of [["trump", "Trump"], ["elon", "Elon Musk"]]) {
+  for (const [key, who] of [["trump", "Trump"]]) {
     const t = brief[key];
     if (!t) continue;
     if (!t.ok) {
@@ -636,12 +649,12 @@ function speak(brief, env) {
 // ───────────────────────────── MCP (agents) ─────────────────────────────
 
 const TOOLS = [
-  { name: "get_market_brief", sections: SECTIONS, description: "Full brief: BTC and altcoin prices, gold and oil, next options expiry, next Fed decision, latest Trump and Elon posts, and world headlines." },
+  { name: "get_market_brief", sections: SECTIONS, description: "Full brief: BTC and altcoin prices, gold and oil, next options expiry, next Fed decision, latest Trump posts, and world headlines." },
   { name: "get_crypto_prices", sections: ["crypto"], description: "Current USD prices with 24h and 7-day % change for BTC, ETH, SOL, NEAR, SUI and ZEC." },
   { name: "get_gold_oil_prices", sections: ["commodities"], description: "Current gold (per ounce), WTI and Brent oil (per barrel) prices with 24h and 7-day % change." },
-  { name: "get_options_expiry", sections: ["options"], description: "Next Deribit BTC/ETH options expiry: time, notional open interest, put/call ratio and max pain, plus the biggest expiry in the next 35 days." },
+  { name: "get_options_expiry", sections: ["options"], description: "Next BTC/ETH options expiry (Deribit, or OKX as backup): time, notional open interest, put/call ratio and max pain, plus the biggest expiry in the next 35 days." },
   { name: "get_fed_schedule", sections: ["fed"], description: "Next FOMC interest-rate decision date and time, upcoming meetings and the current fed funds rate." },
-  { name: "get_latest_posts", sections: ["trump", "elon"], description: "Latest posts from Donald Trump (Truth Social) and Elon Musk (X)." },
+  { name: "get_trump_posts", sections: ["trump"], description: "Latest posts from Donald Trump on Truth Social." },
   { name: "get_world_news", sections: ["news"], description: "Current top world headlines from major RSS news feeds." },
 ];
 
@@ -664,8 +677,8 @@ async function handleMcp(request, env) {
         return reply({
           protocolVersion: supported.includes(asked) ? asked : "2025-06-18",
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: "market-brief", version: VERSION },
-          instructions: "Live market brief. Use get_market_brief for everything, or a specific tool for one topic. Times are UTC ISO in data.",
+          serverInfo: { name: "market-analysis", version: VERSION },
+          instructions: "Live market analysis. Use get_market_brief for everything, or a specific tool for one topic. Times are UTC ISO in data.",
         });
       }
       case "ping":
@@ -704,7 +717,7 @@ async function handleMcp(request, env) {
 // ───────────────────────────── docs for agents ─────────────────────────────
 
 function llmsTxt(origin, keyQ) {
-  return `# Market Brief
+  return `# Market Analysis
 
 Live crypto, options, Fed, social-post and news brief for an assistant to read.
 
@@ -715,7 +728,7 @@ Live crypto, options, Fed, social-post and news brief for an assistant to read.
 - MCP server (Streamable HTTP): ${origin}/mcp${keyQ}
 - OpenAPI: ${origin}/openapi.json${keyQ}
 
-Sections: crypto (BTC, ETH, SOL, NEAR, SUI, ZEC in USD with 24h and 7d % change), commodities (gold per ounce, WTI and Brent oil per barrel, with 24h and 7d % change), options (next Deribit BTC/ETH expiry with notional open interest, put/call ratio, max pain), fed (next FOMC rate decision, current fed funds rate), trump (latest Truth Social posts), elon (latest X posts), news (world headlines).
+Sections: crypto (BTC, ETH, SOL, NEAR, SUI, ZEC in USD with 24h and 7d % change), commodities (gold per ounce, WTI and Brent oil per barrel, with 24h and 7d % change), options (next BTC/ETH expiry from Deribit or OKX, with notional open interest, put/call ratio, max pain), fed (next FOMC rate decision, current fed funds rate), trump (latest Truth Social posts), news (world headlines).
 Multiple sections: ?sections=crypto,fed. Times in JSON are UTC ISO 8601.
 `;
 }
@@ -723,7 +736,7 @@ Multiple sections: ?sections=crypto,fed. Times in JSON are UTC ISO 8601.
 function openApi(origin) {
   return {
     openapi: "3.1.0",
-    info: { title: "Market Brief", version: VERSION, description: "Live crypto prices, options expiry, Fed schedule, Trump/Elon posts and world news." },
+    info: { title: "Market Analysis", version: VERSION, description: "Live crypto, gold and oil prices, options expiry, Fed schedule, Trump posts and world news." },
     servers: [{ url: origin }],
     components: { securitySchemes: { key: { type: "apiKey", in: "query", name: "key" } } },
     security: [{ key: [] }],
@@ -731,10 +744,10 @@ function openApi(origin) {
       "/api": {
         get: {
           operationId: "getMarketBrief",
-          summary: "Get the market brief as JSON",
+          summary: "Get the market analysis as JSON",
           parameters: [{
             name: "sections", in: "query", required: false,
-            description: "Comma-separated: crypto, commodities, options, fed, trump, elon, news. Default all.",
+            description: "Comma-separated: crypto, commodities, options, fed, trump, news. Default all.",
             schema: { type: "string" },
           }],
           responses: { 200: { description: "Brief", content: { "application/json": { schema: { type: "object" } } } } },
@@ -758,12 +771,12 @@ function page(key) {
   const kq = key ? `?key=${encodeURIComponent(key)}` : "";
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Market Brief</title>
+<title>Market Analysis</title>
 <meta name="theme-color" content="#0d0f12">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="Market Brief">
+<meta name="apple-mobile-web-app-title" content="Market Analysis">
 <link rel="apple-touch-icon" href="/icon-180.png">
 <link rel="icon" type="image/png" href="/icon-180.png">
 <link rel="manifest" href="/manifest.webmanifest${kq}">
@@ -795,7 +808,7 @@ pre{white-space:pre-wrap;background:#0a0c0f;border-radius:10px;padding:12px;font
 .skel{height:64px;border-radius:10px;background:linear-gradient(90deg,#1b2027,#222831,#1b2027);background-size:200% 100%;animation:sh 1.2s infinite}
 @keyframes sh{to{background-position:-200% 0}}
 </style></head><body>
-<header><h1>Market Brief</h1><div id="sub">Loading…</div><button id="rbtn" aria-label="Refresh">↻</button></header>
+<header><h1>Market Analysis</h1><div id="sub">Loading…</div><button id="rbtn" aria-label="Refresh">↻</button></header>
 <div id="ptr">↓ Pull to refresh</div>
 <main>
 <div id="out">${'<div class="card"><div class="skel"></div></div>'.repeat(4)}</div>
@@ -818,9 +831,9 @@ function render(d,speech){
   const tile=(lbl,price,p,cls)=>'<div class="coin'+(cls||"")+'"><b>'+esc(lbl)+'</b><span>'+price+'</span><div class="chg">'+ch(p.change_24h_pct,"24h")+ch(p.change_7d_pct,"7d")+'</div></div>';
   const c=d.crypto;if(c)h+=card("Crypto",c.ok?'<div class="grid">'+c.prices.map((p,i)=>tile(i?p.symbol:p.name+" · "+p.symbol,usd(p.usd),p,i?"":" btc")).join("")+'</div>':bad(c));
   const g=d.commodities;if(g)h+=card("Gold &amp; oil",g.ok?'<div class="grid">'+g.items.map(x=>tile(x.name,x.usd==null?"—":usd(x.usd)+'<small> /'+(x.unit==="ounce"?"oz":"bbl")+'</small>',x)).join("")+'</div>':bad(g));
-  const o=d.options;if(o)h+=card("Options expiry · Deribit",o.ok?o.options.map(x=>{const r=(e,lbl)=>'<div class="row"><small>'+x.currency+lbl+' · '+dt(e.expiry_utc)+' · in '+until(e.expiry_utc)+'</small><div class="big">'+big(e.notional_usd)+'</div><small>Put/call '+(e.put_call_ratio??"—")+' · Max pain '+usd(e.max_pain)+'</small></div>';return r(x.next," next")+(x.biggest_next_35_days?r(x.biggest_next_35_days," largest"):"")}).join(""):bad(o));
+  const o=d.options;if(o)h+=card("Options expiry"+(o.ok?" · "+esc(o.source):""),o.ok?o.options.map(x=>{const r=(e,lbl)=>'<div class="row"><small>'+x.currency+lbl+' · '+dt(e.expiry_utc)+' · in '+until(e.expiry_utc)+'</small><div class="big">'+big(e.notional_usd)+'</div><small>Put/call '+(e.put_call_ratio??"—")+' · Max pain '+usd(e.max_pain)+'</small></div>';return r(x.next," next")+(x.biggest_next_35_days?r(x.biggest_next_35_days," largest"):"")}).join(""):bad(o));
   const f=d.fed;if(f)h+=card("Fed · FOMC",f.next_decision?'<div class="row"><small>Next rate decision · in '+until(f.next_decision.decision_utc)+'</small><div class="big">'+dt(f.next_decision.decision_utc)+'</div><small>'+esc(f.next_decision.dates)+' meeting · 2:00 PM ET</small></div>'+(f.current_rate?'<div class="row">Target range <b>'+(f.current_rate.target_low??"?")+'–'+(f.current_rate.target_high??"?")+'%</b> <small>· EFFR '+(f.current_rate.effective_fed_funds_rate??"?")+'%</small></div>':"")+(f.upcoming||[]).slice(1,4).map(m=>'<div class="row"><small>'+esc(m.dates)+(m.decision===false?' · no rate decision':'')+'</small></div>').join(""):bad(f));
-  for(const [k,t] of [["trump","Trump · Truth Social"],["elon","Elon Musk · X"]]){const x=d[k];if(x)h+=card(t,x.ok?x.posts.map(p=>'<div class="row">'+esc(p.text)+'<br><small>'+ago(p.published)+' · <a href="'+esc(p.url)+'" target="_blank" rel="noopener">open</a></small></div>').join(""):bad(x))}
+  for(const [k,t] of [["trump","Trump · Truth Social"]]){const x=d[k];if(x)h+=card(t,x.ok?x.posts.map(p=>'<div class="row">'+esc(p.text)+'<br><small>'+ago(p.published)+' · <a href="'+esc(p.url)+'" target="_blank" rel="noopener">open</a></small></div>').join(""):bad(x))}
   const n=d.news;if(n)h+=card("World news",n.ok?n.headlines.map(x=>'<div class="row"><a href="'+esc(x.url)+'" target="_blank" rel="noopener">'+esc(x.title)+'</a><br><small>'+esc(x.source)+' · '+ago(x.published)+'</small></div>').join(""):bad(n));
   $("#out").innerHTML=h;if(speech!=null)$("#speech").textContent=speech;
 }
@@ -856,7 +869,7 @@ load();
 function manifest(key) {
   const kq = key ? `?key=${encodeURIComponent(key)}` : "";
   return {
-    name: "Market Brief", short_name: "Market Brief", start_url: "/" + kq, scope: "/",
+    name: "Market Analysis", short_name: "Markets", start_url: "/" + kq, scope: "/",
     display: "standalone", background_color: "#0d0f12", theme_color: "#0d0f12",
     icons: [
       { src: "/icon-180.png", sizes: "180x180", type: "image/png" },

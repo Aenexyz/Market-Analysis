@@ -1,4 +1,4 @@
-name = "market-brief"
+name = "market-analysis"
 main = "worker.js"
 compatibility_date = "2026-12-01"
 
