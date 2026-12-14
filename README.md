@@ -62,7 +62,7 @@ Make more shortcuts for single topics, for example **"Bitcoin price"** → `/sir
 
 ## 4. AI agents
 
-- **Claude:** add a custom connector with the URL `https://market-analysis.YOURNAME.workers.dev/mcp?key=YOUR_KEY`. Then ask "what's the market brief?" It has 6 read-only tools.
+- **Claude:** add a custom connector with the URL `https://market-analysis.YOURNAME.workers.dev/mcp?key=YOUR_KEY`. Then ask "give me the market analysis" It has 7 read-only tools.
 - **ChatGPT custom GPT:** under Actions, import from `https://.../openapi.json?key=YOUR_KEY`, and set authentication to API key, query parameter `key`.
 - **Any other agent or script:** fetch `/api?key=...` (JSON) or `/llms.txt?key=...`.
 
