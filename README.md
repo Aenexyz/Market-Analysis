@@ -7,14 +7,15 @@ One small Cloudflare Worker (free tier) that gathers:
 | `crypto` | BTC, ETH, SOL, NEAR, SUI, ZEC in USD, with 24h and 7-day % change | CoinGecko, with Coinbase as backup | Free |
 | `commodities` | Gold (per ounce), WTI and Brent oil (per barrel), with 24h and 7-day % change | Yahoo Finance futures. Backups: CoinGecko PAX Gold for gold, OilPriceAPI for oil (optional free key) | Free |
 | `options` | Next BTC/ETH options expiry: time, notional open interest, put/call ratio, max pain, plus the biggest expiry in the next 35 days | Deribit public API, with OKX as backup | Free |
-| `fed` | Next FOMC rate decision (in your time zone), upcoming meetings, current fed funds target range | Fed calendar (built in) + NY Fed API | Free |
+| `fed` | Current fed funds rate, next FOMC decision (your time zone), market odds of a cut, hold or hike with the expected rate, and what each usually means for crypto, gold, oil, the dollar and stocks | Fed calendar (built in), NY Fed API, Kalshi prediction market odds | Free |
+| `sentiment` | Crypto Fear & Greed and CNN stock market Fear & Greed (0-100), with yesterday and a week ago | alternative.me, CNN | Free |
 | `trump` | Latest Truth Social posts | trumpstruth.org RSS (unofficial archive) | Free |
 | `news` | Top world headlines | BBC, Al Jazeera, NPR RSS | Free |
 
 ## Endpoints
 
 - `/siri` returns short spoken-style text. Siri reads this.
-- `/siri/crypto`, `/siri/commodities` (or `/siri/gold`, `/siri/oil`), `/siri/options`, `/siri/fed`, `/siri/trump`, `/siri/news` return one topic each. Aliases: `btc`, `posts`, `fomc`.
+- `/siri/crypto`, `/siri/commodities` (or `/siri/gold`, `/siri/oil`), `/siri/options`, `/siri/fed`, `/siri/trump`, `/siri/news`, `/siri/sentiment` (or `/siri/fear`) return one topic each. Aliases: `btc`, `posts`, `fomc`.
 - `/siri?sections=crypto,fed` returns any mix of topics.
 - `/api` returns the full JSON (and `/api/options` etc. for one topic).
 - `/mcp` is an MCP server for Claude or other agents.
@@ -58,11 +59,11 @@ On Android, open the same link in Chrome and use **⋮ → Add to Home screen**.
 3. Add the action **Speak Text** (input: *Contents of URL*).
 4. Say: **"Hey Siri, Market Analysis."**
 
-Make more shortcuts for single topics, for example **"Bitcoin price"** → `/siri/crypto?key=...`, **"Gold and oil"** → `/siri/commodities?key=...`, **"Fed meeting"** → `/siri/fed?key=...`, **"Options expiry"** → `/siri/options?key=...`, **"Trump post"** → `/siri/trump?key=...`.
+Make more shortcuts for single topics, for example **"Bitcoin price"** → `/siri/crypto?key=...`, **"Gold and oil"** → `/siri/commodities?key=...`, **"Fear and greed"** → `/siri/fear?key=...`, **"Fed meeting"** → `/siri/fed?key=...`, **"Options expiry"** → `/siri/options?key=...`, **"Trump post"** → `/siri/trump?key=...`.
 
 ## 4. AI agents
 
-- **Claude:** add a custom connector with the URL `https://market-analysis.YOURNAME.workers.dev/mcp?key=YOUR_KEY`. Then ask "give me the market analysis" It has 7 read-only tools.
+- **Claude:** add a custom connector with the URL `https://market-analysis.YOURNAME.workers.dev/mcp?key=YOUR_KEY`. Then ask "give me the market analysis" It has 8 read-only tools.
 - **ChatGPT custom GPT:** under Actions, import from `https://.../openapi.json?key=YOUR_KEY`, and set authentication to API key, query parameter `key`.
 - **Any other agent or script:** fetch `/api?key=...` (JSON) or `/llms.txt?key=...`.
 

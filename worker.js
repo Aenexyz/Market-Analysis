@@ -18,7 +18,7 @@
 //   OILPRICEAPI_KEY    optional free oilpriceapi.com key, backup for oil if Yahoo is down
 // Optional KV binding named CACHE keeps the cache across restarts.
 
-const VERSION = "1.3.0";
+const VERSION = "1.4.0";
 
 const DEFAULTS = {
   TZ: "Asia/Manila",
@@ -46,12 +46,13 @@ const FED_SCHEDULE = [
   { dates: "January 25-26, 2028", decision_utc: "2028-01-26T19:00:00Z", decision: true },
 ];
 
-const SECTIONS = ["crypto", "commodities", "options", "fed", "trump", "news"];
+const SECTIONS = ["crypto", "commodities", "sentiment", "options", "fed", "trump", "news"];
 const ALIASES = {
   prices: ["crypto"], price: ["crypto"], btc: ["crypto"], coins: ["crypto"], altcoins: ["crypto"],
   gold: ["commodities"], oil: ["commodities"], commodity: ["commodities"], markets: ["crypto", "commodities"],
   expiry: ["options"], deribit: ["options"],
-  rates: ["fed"], fomc: ["fed"],
+  rates: ["fed"], fomc: ["fed"], rate: ["fed"],
+  fear: ["sentiment"], greed: ["sentiment"], feargreed: ["sentiment"], fng: ["sentiment"],
   tweets: ["trump"], posts: ["trump"], truth: ["trump"],
   headlines: ["news"], all: SECTIONS, brief: SECTIONS,
 };
@@ -446,6 +447,117 @@ async function getOptions(env) {
   return { ok: true, source: [...new Set(out.map((o) => o.source))].join(", "), options: out, errors: errors.length ? errors : undefined };
 }
 
+// What a Fed move usually means for the markets in this app. General tendencies, not predictions.
+const FED_SCENARIOS = {
+  cut: {
+    label: "If the Fed cuts",
+    summary: "Cheaper money usually lifts risk assets and weakens the dollar.",
+    effects: {
+      crypto: "Usually positive: lower rates make holding non-yielding, riskier assets more attractive.",
+      gold: "Usually positive: gold pays no interest, so lower rates and a weaker dollar help it.",
+      oil: "Mixed to positive: hopes of stronger growth and a weaker dollar can lift prices.",
+      dollar: "Usually weaker, as US yields fall relative to other countries.",
+      stocks: "Usually positive, especially growth and tech stocks.",
+    },
+    caveat: "A surprise or emergency cut can signal economic trouble and hit markets at first.",
+  },
+  hold: {
+    label: "If the Fed holds",
+    summary: "Markets react mostly to the statement and press conference about future moves.",
+    effects: {
+      crypto: "Depends on the tone: hints of future cuts help, hints of hikes hurt.",
+      gold: "Little change unless the outlook for rates shifts.",
+      oil: "Driven more by supply, demand and geopolitics than by the Fed that day.",
+      dollar: "Moves with the tone of the guidance.",
+      stocks: "Driven by the guidance and the Fed's new projections.",
+    },
+    caveat: "A hold when markets expected a move counts as a surprise and can move prices sharply.",
+  },
+  hike: {
+    label: "If the Fed hikes",
+    summary: "Tighter money usually pressures risk assets and strengthens the dollar.",
+    effects: {
+      crypto: "Usually negative: higher yields elsewhere pull money away from risky assets.",
+      gold: "Usually negative: holding gold costs more when cash and bonds pay more.",
+      oil: "Usually softer, on worries about slower growth and a stronger dollar.",
+      dollar: "Usually stronger, as US yields rise.",
+      stocks: "Usually negative, especially high-valuation growth stocks.",
+    },
+    caveat: "A hike that markets fully expected is often already priced in.",
+  },
+};
+
+// Kalshi outcome label -> change in basis points
+function kalshiOutcomeBps(label) {
+  const t = (label || "").toLowerCase();
+  if (/maintain|no change|hold/.test(t)) return 0;
+  const big = />\s*25|more than 25|50/.test(t);
+  if (/cut/.test(t)) return big ? -50 : -25;
+  if (/hike|raise|increase/.test(t)) return big ? 50 : 25;
+  return null;
+}
+const kalshiPrice = (m) => {
+  const num = (v) => (v == null || v === "" ? null : parseFloat(v));
+  const dollars = (k) => num(m[k + "_dollars"]);
+  const cents = (k) => (num(m[k]) == null ? null : num(m[k]) / 100);
+  const bid = dollars("yes_bid") ?? cents("yes_bid");
+  const ask = dollars("yes_ask") ?? cents("yes_ask");
+  const last = dollars("last_price") ?? cents("last_price");
+  if (bid != null && ask != null && ask > 0 && ask >= bid) return (bid + ask) / 2;
+  return last ?? bid ?? null;
+};
+const MON3 = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+
+async function fedExpectations(meetings, rate) {
+  const j = await fetchJSON(
+    "https://api.elections.kalshi.com/trade-api/v2/events?series_ticker=KXFEDDECISION&status=open&with_nested_markets=true&limit=50",
+    { headers: { accept: "application/json" } }
+  );
+  const events = j.events || [];
+  const mid = rate && rate.target_low != null && rate.target_high != null ? (rate.target_low + rate.target_high) / 2 : null;
+  const out = [];
+  let runningBps = 0;
+  for (const m of meetings) {
+    const d = new Date(m.decision_utc);
+    const suffix = String(d.getUTCFullYear()).slice(2) + MON3[d.getUTCMonth()];
+    const ev = events.find((e) => (e.event_ticker || "").toUpperCase().endsWith("-" + suffix));
+    if (!ev) continue;
+    const outcomes = [];
+    for (const mk of ev.markets || []) {
+      const label = mk.yes_sub_title || mk.subtitle || mk.title || mk.ticker;
+      const bps = kalshiOutcomeBps(label);
+      const p = kalshiPrice(mk);
+      if (bps == null || p == null) continue;
+      outcomes.push({ outcome: label, change_bps: bps, probability: p });
+    }
+    const total = outcomes.reduce((s, o) => s + o.probability, 0);
+    if (!total) continue;
+    outcomes.forEach((o) => (o.probability = round((o.probability / total) * 100, 1)));
+    outcomes.sort((a, b) => b.probability - a.probability);
+    const expBps = outcomes.reduce((s, o) => s + (o.probability / 100) * o.change_bps, 0);
+    runningBps += expBps;
+    const top = outcomes[0];
+    out.push({
+      meeting: m.dates,
+      decision_utc: m.decision_utc,
+      most_likely: top.outcome,
+      most_likely_probability: top.probability,
+      odds: {
+        cut: round(outcomes.filter((o) => o.change_bps < 0).reduce((s, o) => s + o.probability, 0), 1),
+        hold: round(outcomes.filter((o) => o.change_bps === 0).reduce((s, o) => s + o.probability, 0), 1),
+        hike: round(outcomes.filter((o) => o.change_bps > 0).reduce((s, o) => s + o.probability, 0), 1),
+      },
+      outcomes,
+      expected_change_bps: round(expBps, 1),
+      expected_rate_mid: mid != null ? round(mid + runningBps / 100, 3) : null,
+      market_url: `https://kalshi.com/markets/kxfeddecision/fed-meeting/${(ev.event_ticker || "").toLowerCase()}`,
+    });
+    if (out.length >= 3) break;
+  }
+  if (!out.length) throw new Error("no matching Kalshi markets");
+  return out;
+}
+
 async function getFed(env) {
   let sched = FED_SCHEDULE;
   if (env.FED_SCHEDULE) {
@@ -453,7 +565,8 @@ async function getFed(env) {
   }
   const now = Date.now();
   const upcoming = sched.filter((m) => Date.parse(m.decision_utc) > now);
-  const next = upcoming.find((m) => m.decision !== false) || null;
+  const decisions = upcoming.filter((m) => m.decision !== false);
+  const next = decisions[0] || null;
   const last = [...sched].reverse().find((m) => m.decision !== false && Date.parse(m.decision_utc) <= now) || null;
   let rate = null;
   try {
@@ -468,14 +581,67 @@ async function getFed(env) {
       };
     }
   } catch (_) {}
+  let expectations = null, expectationsError;
+  try { expectations = await fedExpectations(decisions.slice(0, 4), rate); }
+  catch (e) { expectationsError = `Market odds unavailable (${e.message})`; }
+  const sources = ["Federal Reserve FOMC calendar", "New York Fed (EFFR)"];
+  if (expectations) sources.push("Kalshi prediction market odds");
   return {
     ok: true,
-    source: "Federal Reserve FOMC calendar; New York Fed (EFFR)",
+    source: sources.join("; "),
+    current_rate: rate,
     next_decision: next,
+    expectations,
+    expectations_error: expectationsError,
+    scenarios: FED_SCENARIOS,
     last_decision: last,
     upcoming: upcoming.slice(0, 4),
-    current_rate: rate,
-    note: "Dates are tentative until confirmed at the preceding meeting. Statement at 2:00 PM US Eastern, press conference 2:30 PM.",
+    note: "Dates are tentative until confirmed at the preceding meeting. Statement at 2:00 PM US Eastern, press conference 2:30 PM. Odds are market-implied, not forecasts by this app. Scenario notes describe typical reactions, not guarantees.",
+  };
+}
+
+const FNG_LABEL = (v) => (v <= 24 ? "Extreme Fear" : v <= 44 ? "Fear" : v <= 55 ? "Neutral" : v <= 75 ? "Greed" : "Extreme Greed");
+const titleCase = (s) => String(s || "").replace(/\b\w/g, (c) => c.toUpperCase());
+
+async function getSentiment(env) {
+  const [crypto, stocks] = await Promise.all([
+    (async () => {
+      try {
+        const j = await fetchJSON("https://api.alternative.me/fng/?limit=8&format=json");
+        const d = j.data || [];
+        if (!d.length) throw new Error("empty");
+        const v = (i) => (d[i] ? parseInt(d[i].value, 10) : null);
+        return {
+          ok: true, name: "Crypto Fear & Greed", source: "alternative.me",
+          value: v(0), label: d[0].value_classification || FNG_LABEL(v(0)),
+          yesterday: v(1), week_ago: v(7),
+          updated: d[0].timestamp ? new Date(+d[0].timestamp * 1000).toISOString() : null,
+        };
+      } catch (e) { return { ok: false, name: "Crypto Fear & Greed", error: e.message }; }
+    })(),
+    (async () => {
+      try {
+        const j = await fetchJSON("https://production.dataviz.cnn.io/index/fearandgreed/graphdata", {
+          headers: { "user-agent": BROWSER_UA, accept: "application/json", referer: "https://edition.cnn.com/" },
+        });
+        const f = j.fear_and_greed;
+        if (!f || f.score == null) throw new Error("no score");
+        const r = (x) => (x == null ? null : Math.round(x));
+        return {
+          ok: true, name: "Stock Market Fear & Greed", source: "CNN Business",
+          value: r(f.score), label: titleCase(f.rating) || FNG_LABEL(r(f.score)),
+          yesterday: r(f.previous_close), week_ago: r(f.previous_1_week), month_ago: r(f.previous_1_month),
+          updated: f.timestamp || null,
+        };
+      } catch (e) { return { ok: false, name: "Stock Market Fear & Greed", error: e.message }; }
+    })(),
+  ]);
+  if (!crypto.ok && !stocks.ok) return { ok: false, error: `Fear & Greed unavailable (crypto: ${crypto.error}; stocks: ${stocks.error})` };
+  return {
+    ok: true,
+    source: [crypto.ok && "alternative.me", stocks.ok && "CNN Business"].filter(Boolean).join(", "),
+    indexes: [crypto, stocks],
+    scale: "0-24 Extreme Fear, 25-44 Fear, 45-55 Neutral, 56-75 Greed, 76-100 Extreme Greed",
   };
 }
 
@@ -519,7 +685,8 @@ const LOADERS = {
   crypto: { ttl: () => 60, fn: getCrypto },
   commodities: { ttl: () => 300, fn: getCommodities },
   options: { ttl: () => 300, fn: getOptions },
-  fed: { ttl: () => 3600, fn: getFed },
+  fed: { ttl: () => 900, fn: getFed },
+  sentiment: { ttl: () => 900, fn: getSentiment },
   trump: { ttl: () => 300, fn: getTrump },
   news: { ttl: () => 600, fn: getNews },
 };
@@ -611,16 +778,50 @@ function speak(brief, env) {
     }
   }
 
+  const sent = brief.sentiment;
+  if (sent) {
+    if (!sent.ok) lines.push("The Fear and Greed index is unavailable right now.");
+    else {
+      const parts = sent.indexes.filter((x) => x.ok).map((x) => {
+        let t = `${x.name.replace(" Fear & Greed", "")} is at ${x.value}, ${x.label}`;
+        if (x.week_ago != null && x.week_ago !== x.value) t += `, ${x.value > x.week_ago ? "up" : "down"} from ${x.week_ago} a week ago`;
+        return t;
+      });
+      lines.push(`Fear and Greed: ${parts.join(". ")}.`);
+    }
+  }
+
   const f = brief.fed;
   if (f) {
-    if (f.next_decision) {
-      lines.push(
-        `The next Fed rate decision is ${when(f.next_decision.decision_utc, tz)} your time, ${untilWords(f.next_decision.decision_utc)}. That's 2 PM Eastern on the last day of the ${f.next_decision.dates} meeting.`
-      );
-    } else lines.push("No upcoming Fed meeting is on my schedule; the schedule needs updating.");
     const r = f.current_rate;
-    if (r && r.target_low != null && r.target_high != null) lines.push(`The fed funds target range is ${r.target_low} to ${r.target_high} percent.`);
-    else if (r && r.effective_fed_funds_rate != null) lines.push(`The effective fed funds rate is ${r.effective_fed_funds_rate} percent.`);
+    if (r && r.target_low != null && r.target_high != null) {
+      lines.push(`The Fed's current rate is ${r.target_low} to ${r.target_high} percent${r.effective_fed_funds_rate != null ? `, with the effective rate at ${r.effective_fed_funds_rate}` : ""}.`);
+    } else if (r && r.effective_fed_funds_rate != null) lines.push(`The effective fed funds rate is ${r.effective_fed_funds_rate} percent.`);
+    if (f.next_decision) {
+      lines.push(`The next rate decision is ${when(f.next_decision.decision_utc, tz)} your time, ${untilWords(f.next_decision.decision_utc)}.`);
+    } else lines.push("No upcoming Fed meeting is on the schedule; it needs updating.");
+    const e = f.expectations && f.expectations[0];
+    if (e) {
+      let t = `Markets give a ${Math.round(e.odds.hold)}% chance of no change, ${Math.round(e.odds.cut)}% for a cut and ${Math.round(e.odds.hike)}% for a hike`;
+      if (e.expected_rate_mid != null && r && r.target_low != null) {
+        const nowMid = (r.target_low + r.target_high) / 2;
+        const diff = Math.round((e.expected_rate_mid - nowMid) * 100);
+        t += Math.abs(diff) < 3 ? ", so the expected rate is about the same as now" : `, so the expected rate is about ${Math.abs(diff)} basis points ${diff > 0 ? "higher" : "lower"} than now`;
+      }
+      lines.push(t + ".");
+      const say = (o) => o.change_bps === 0 ? "no change" : `${Math.abs(o.change_bps) > 25 ? "a big" : "a quarter-point"} ${o.change_bps < 0 ? "cut" : "hike"}`;
+      const later = f.expectations.slice(1).map((x) => `${x.meeting.split(" ")[0]}: ${say(x.outcomes[0])} at ${Math.round(x.most_likely_probability)}%`);
+      if (solo && later.length) lines.push(`Later meetings, most likely outcome. ${later.join(". ")}.`);
+      const key = e.odds.cut >= e.odds.hold && e.odds.cut >= e.odds.hike ? "cut" : e.odds.hike >= e.odds.hold ? "hike" : "hold";
+      if (solo) {
+        for (const k of ["cut", "hike"]) {
+          const sc = f.scenarios[k];
+          lines.push(`${sc.label}: ${sc.summary} Crypto: ${sc.effects.crypto} Gold: ${sc.effects.gold}`);
+        }
+      } else {
+        lines.push(`${f.scenarios[key].label}, ${f.scenarios[key].summary.charAt(0).toLowerCase() + f.scenarios[key].summary.slice(1)}`);
+      }
+    }
   }
 
   for (const [key, who] of [["trump", "Trump"]]) {
@@ -653,7 +854,8 @@ const TOOLS = [
   { name: "get_crypto_prices", sections: ["crypto"], description: "Current USD prices with 24h and 7-day % change for BTC, ETH, SOL, NEAR, SUI and ZEC." },
   { name: "get_gold_oil_prices", sections: ["commodities"], description: "Current gold (per ounce), WTI and Brent oil (per barrel) prices with 24h and 7-day % change." },
   { name: "get_options_expiry", sections: ["options"], description: "Next BTC/ETH options expiry (Deribit, or OKX as backup): time, notional open interest, put/call ratio and max pain, plus the biggest expiry in the next 35 days." },
-  { name: "get_fed_schedule", sections: ["fed"], description: "Next FOMC interest-rate decision date and time, upcoming meetings and the current fed funds rate." },
+  { name: "get_fed_schedule", sections: ["fed"], description: "Current fed funds rate, next FOMC decision date, market-implied odds of a cut/hold/hike (Kalshi) with the expected rate, and what a cut or hike typically means for crypto, gold, oil, the dollar and stocks." },
+  { name: "get_fear_greed", sections: ["sentiment"], description: "Crypto Fear & Greed index (alternative.me) and CNN stock market Fear & Greed index, with yesterday and week-ago values." },
   { name: "get_trump_posts", sections: ["trump"], description: "Latest posts from Donald Trump on Truth Social." },
   { name: "get_world_news", sections: ["news"], description: "Current top world headlines from major RSS news feeds." },
 ];
@@ -728,7 +930,7 @@ Live crypto, options, Fed, social-post and news brief for an assistant to read.
 - MCP server (Streamable HTTP): ${origin}/mcp${keyQ}
 - OpenAPI: ${origin}/openapi.json${keyQ}
 
-Sections: crypto (BTC, ETH, SOL, NEAR, SUI, ZEC in USD with 24h and 7d % change), commodities (gold per ounce, WTI and Brent oil per barrel, with 24h and 7d % change), options (next BTC/ETH expiry from Deribit or OKX, with notional open interest, put/call ratio, max pain), fed (next FOMC rate decision, current fed funds rate), trump (latest Truth Social posts), news (world headlines).
+Sections: crypto (BTC, ETH, SOL, NEAR, SUI, ZEC in USD with 24h and 7d % change), commodities (gold per ounce, WTI and Brent oil per barrel, with 24h and 7d % change), options (next BTC/ETH expiry from Deribit or OKX, with notional open interest, put/call ratio, max pain), sentiment (crypto and stock market Fear & Greed indexes), fed (current fed funds rate, next FOMC decision, market odds of cut/hold/hike and expected rate, typical market effects of a cut or hike), trump (latest Truth Social posts), news (world headlines).
 Multiple sections: ?sections=crypto,fed. Times in JSON are UTC ISO 8601.
 `;
 }
@@ -747,7 +949,7 @@ function openApi(origin) {
           summary: "Get the market analysis as JSON",
           parameters: [{
             name: "sections", in: "query", required: false,
-            description: "Comma-separated: crypto, commodities, options, fed, trump, news. Default all.",
+            description: "Comma-separated: crypto, commodities, sentiment, options, fed, trump, news. Default all.",
             schema: { type: "string" },
           }],
           responses: { 200: { description: "Brief", content: { "application/json": { schema: { type: "object" } } } } },
@@ -803,6 +1005,10 @@ main{max-width:760px;margin:auto;padding:6px max(14px,env(safe-area-inset-right)
 .up{color:var(--up)}.dn{color:var(--dn)}small{color:var(--mut)}a{color:#8ab4f8;text-decoration:none}
 .row{padding:9px 0;border-top:1px solid var(--line)}.row:first-of-type{border-top:0}.err{color:var(--dn)}
 .big{font-size:20px;font-weight:600;font-variant-numeric:tabular-nums}
+.pbar{display:grid;grid-template-columns:42px 1fr 42px;align-items:center;gap:8px;margin:6px 0;font-size:13px}.pbar div{height:8px;background:#0a0c0f;border-radius:4px;overflow:hidden}.pbar i{display:block;height:100%;border-radius:4px}.pbar b{text-align:right;font-variant-numeric:tabular-nums}.bc{background:var(--up)}.bh{background:#8b95a1}.bk{background:var(--dn)}
+.lm{display:flex;justify-content:space-between;gap:8px;font-size:13px;padding:2px 0}.lm b{font-weight:500}
+details.sc{border-top:1px solid var(--line);padding:9px 0}details.sc summary{cursor:pointer;font-weight:600;list-style:none}details.sc summary::-webkit-details-marker{display:none}details.sc summary:before{content:'▸ ';color:var(--mut)}details[open].sc summary:before{content:'▾ '}details.cut summary{color:var(--up)}details.hike summary{color:var(--dn)}.eff{font-size:13px;padding:4px 0 0 14px}.eff b{color:var(--mut);font-weight:500;margin-right:4px}
+.fng{display:grid;grid-template-columns:1fr 1fr;gap:14px}.fng .big{font-size:34px}.gauge{position:relative;height:8px;border-radius:4px;margin:8px 0 6px;background:linear-gradient(90deg,#ff4d4d,#ff9f43 30%,#8b95a1 50%,#7bd88f 70%,#22c55e)}.gauge i{position:absolute;top:-3px;width:4px;height:14px;margin-left:-2px;background:#fff;border-radius:2px}
 pre{white-space:pre-wrap;background:#0a0c0f;border-radius:10px;padding:12px;font:13px/1.5 ui-monospace,Menlo,monospace;margin:0}
 .foot{color:var(--mut);font-size:12px;text-align:center;margin-top:18px}
 .skel{height:64px;border-radius:10px;background:linear-gradient(90deg,#1b2027,#222831,#1b2027);background-size:200% 100%;animation:sh 1.2s infinite}
@@ -822,6 +1028,7 @@ const big=n=>n>=1e9?"$"+(n/1e9).toFixed(2)+"B":n>=1e6?"$"+(n/1e6).toFixed(0)+"M"
 const dt=s=>s?new Date(s).toLocaleString([], {weekday:"short",month:"short",day:"numeric",hour:"numeric",minute:"2-digit"}):"";
 const until=s=>{const h=(Date.parse(s)-Date.now())/36e5;return h<1?Math.max(1,Math.round(h*60))+" min":h<48?Math.round(h)+" h":Math.round(h/24)+" days"};
 const ago=s=>{if(!s)return"";const m=(Date.now()-Date.parse(s))/6e4;return m<1?"just now":m<60?Math.round(m)+"m ago":m<2160?Math.round(m/60)+"h ago":Math.round(m/1440)+"d ago"};
+const fcol=v=>v<=24?'#ff4d4d':v<=44?'#ff9f43':v<=55?'#c9ced6':v<=75?'#7bd88f':'#22c55e';
 const card=(t,h)=>'<div class="card"><h2>'+t+'</h2>'+h+'</div>';
 const bad=x=>'<div class="err">'+esc(x&&x.error||"Unavailable")+'</div>';
 const store={get(k){try{return JSON.parse(localStorage.getItem(k))}catch(e){return null}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
@@ -831,8 +1038,20 @@ function render(d,speech){
   const tile=(lbl,price,p,cls)=>'<div class="coin'+(cls||"")+'"><b>'+esc(lbl)+'</b><span>'+price+'</span><div class="chg">'+ch(p.change_24h_pct,"24h")+ch(p.change_7d_pct,"7d")+'</div></div>';
   const c=d.crypto;if(c)h+=card("Crypto",c.ok?'<div class="grid">'+c.prices.map((p,i)=>tile(i?p.symbol:p.name+" · "+p.symbol,usd(p.usd),p,i?"":" btc")).join("")+'</div>':bad(c));
   const g=d.commodities;if(g)h+=card("Gold &amp; oil",g.ok?'<div class="grid">'+g.items.map(x=>tile(x.name,x.usd==null?"—":usd(x.usd)+'<small> /'+(x.unit==="ounce"?"oz":"bbl")+'</small>',x)).join("")+'</div>':bad(g));
+  const se=d.sentiment;if(se)h+=card("Fear &amp; Greed",se.ok?'<div class="fng">'+se.indexes.map(i=>i.ok?'<div><b>'+esc(i.name.replace(" Fear & Greed",""))+'</b><div class="big" style="color:'+fcol(i.value)+'">'+i.value+'</div><small style="color:'+fcol(i.value)+'">'+esc(i.label)+'</small><div class="gauge"><i style="left:'+i.value+'%"></i></div><small>Yesterday '+(i.yesterday??"—")+' · Week ago '+(i.week_ago??"—")+'</small></div>':'<div><b>'+esc(i.name)+'</b><br><small class="err">Unavailable</small></div>').join("")+'</div>':bad(se));
   const o=d.options;if(o)h+=card("Options expiry"+(o.ok?" · "+esc(o.source):""),o.ok?o.options.map(x=>{const r=(e,lbl)=>'<div class="row"><small>'+x.currency+lbl+' · '+dt(e.expiry_utc)+' · in '+until(e.expiry_utc)+'</small><div class="big">'+big(e.notional_usd)+'</div><small>Put/call '+(e.put_call_ratio??"—")+' · Max pain '+usd(e.max_pain)+'</small></div>';return r(x.next," next")+(x.biggest_next_35_days?r(x.biggest_next_35_days," largest"):"")}).join(""):bad(o));
-  const f=d.fed;if(f)h+=card("Fed · FOMC",f.next_decision?'<div class="row"><small>Next rate decision · in '+until(f.next_decision.decision_utc)+'</small><div class="big">'+dt(f.next_decision.decision_utc)+'</div><small>'+esc(f.next_decision.dates)+' meeting · 2:00 PM ET</small></div>'+(f.current_rate?'<div class="row">Target range <b>'+(f.current_rate.target_low??"?")+'–'+(f.current_rate.target_high??"?")+'%</b> <small>· EFFR '+(f.current_rate.effective_fed_funds_rate??"?")+'%</small></div>':"")+(f.upcoming||[]).slice(1,4).map(m=>'<div class="row"><small>'+esc(m.dates)+(m.decision===false?' · no rate decision':'')+'</small></div>').join(""):bad(f));
+  const f=d.fed;if(f){let x="";const r=f.current_rate;
+   if(r&&r.target_low!=null)x+='<div class="row"><small>Current fed funds target</small><div class="big">'+r.target_low+'–'+r.target_high+'%</div><small>Effective rate '+(r.effective_fed_funds_rate??"?")+'% · as of '+esc(r.as_of||"")+'</small></div>';
+   if(f.next_decision)x+='<div class="row"><small>Next rate decision · in '+until(f.next_decision.decision_utc)+'</small><div class="big">'+dt(f.next_decision.decision_utc)+'</div><small>'+esc(f.next_decision.dates)+' meeting · 2:00 PM ET</small></div>';
+   const ex=f.expectations||[];
+   if(ex.length){const e=ex[0];const bar=(lbl,v,cls)=>'<div class="pbar"><span>'+lbl+'</span><div><i class="'+cls+'" style="width:'+Math.max(v,1)+'%"></i></div><b>'+Math.round(v)+'%</b></div>';
+     x+='<div class="row"><small>What markets expect next meeting (Kalshi)</small>'+bar("Cut",e.odds.cut,"bc")+bar("Hold",e.odds.hold,"bh")+bar("Hike",e.odds.hike,"bk");
+     if(e.expected_rate_mid!=null&&r&&r.target_low!=null){const now=(r.target_low+r.target_high)/2,df=Math.round((e.expected_rate_mid-now)*100);x+='<small>Expected rate ≈ '+e.expected_rate_mid.toFixed(2)+'% (midpoint) vs '+now.toFixed(3).replace(/0$/,"")+'% now · '+(Math.abs(df)<3?"about the same":(df>0?"+":"−")+Math.abs(df)+" bp")+'</small>';}
+     x+='</div>';
+     if(ex.length>1)x+='<div class="row"><small>Later meetings · most likely</small>'+ex.slice(1).map(m=>'<div class="lm"><span>'+esc(m.meeting)+'</span><b>'+esc(m.most_likely)+' '+Math.round(m.most_likely_probability)+'%</b></div>').join("")+(ex[ex.length-1].expected_rate_mid!=null?'<small>Expected rate by '+esc(ex[ex.length-1].meeting.split(",")[0])+': ≈ '+ex[ex.length-1].expected_rate_mid.toFixed(2)+'%</small>':"")+'</div>';
+   }else if(f.expectations_error)x+='<div class="row"><small class="err">'+esc(f.expectations_error)+'</small></div>';
+   if(f.scenarios)x+=["cut","hold","hike"].map(k=>{const s=f.scenarios[k];return '<details class="sc '+k+'"><summary>'+esc(s.label)+' <small>— '+esc(s.summary)+'</small></summary>'+Object.entries(s.effects).map(([a,t])=>'<div class="eff"><b>'+esc(a.charAt(0).toUpperCase()+a.slice(1))+'</b> '+esc(t)+'</div>').join("")+'<div class="eff"><small>'+esc(s.caveat)+'</small></div></details>'}).join("");
+   h+=card("Fed rate",x||bad(f));}
   for(const [k,t] of [["trump","Trump · Truth Social"]]){const x=d[k];if(x)h+=card(t,x.ok?x.posts.map(p=>'<div class="row">'+esc(p.text)+'<br><small>'+ago(p.published)+' · <a href="'+esc(p.url)+'" target="_blank" rel="noopener">open</a></small></div>').join(""):bad(x))}
   const n=d.news;if(n)h+=card("World news",n.ok?n.headlines.map(x=>'<div class="row"><a href="'+esc(x.url)+'" target="_blank" rel="noopener">'+esc(x.title)+'</a><br><small>'+esc(x.source)+' · '+ago(x.published)+'</small></div>').join(""):bad(n));
   $("#out").innerHTML=h;if(speech!=null)$("#speech").textContent=speech;
