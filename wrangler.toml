@@ -1,0 +1,16 @@
+name = "market-brief"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+TZ = "Asia/Manila"
+
+# Optional: keeps the cache across restarts so Elon's X posts aren't re-bought.
+# Create it with:  npx wrangler kv namespace create CACHE   then paste the id below.
+[[kv_namespaces]]
+binding = "CACHE"
+id = "800b9afa3f2c47808ad6a545de000dac"
+
+# Secrets (set with: npx wrangler secret put NAME)
+#   ACCESS_KEY      any password you choose
+#   X_BEARER_TOKEN  from developer.x.com (for Elon's posts)
